@@ -50,6 +50,12 @@ def can_send_message():
     return True
 
 
+def limit_traceback(trace):
+    """Keep the most recent frames and exception when the traceback is too long."""
+    limit = int(toolkit.config.get('ckanext.push_errors.traceback_length', 4000))
+    return trace[-limit:] if limit > 0 else ''
+
+
 class PushErrorHandler(Handler):
 
     def emit(self, record):
@@ -63,6 +69,10 @@ class PushErrorHandler(Handler):
                 f'[{extras.get("name")}]::{extras.get("levelname")}::'
                 f'{extras.get("asctime")}'
             )
+            if record.exc_text:
+                trace = limit_traceback(record.exc_text)
+                if trace:
+                    msg += f'\nTRACE\n```{trace}```'
             push_message(msg)
 
 
@@ -90,6 +100,10 @@ def push_message(message, extra_context={}):
 
     url = toolkit.config.get('ckanext.push_errors.url')
 
+    if not url:
+        log.warning('push-errors: No URL configured. Message not sent.')
+        return None
+
     # Context vars
     ctx = {
         'site_url': toolkit.config.get('ckan.site_url'),  # For user to know the environment (if multiple)
@@ -107,11 +121,6 @@ def push_message(message, extra_context={}):
 
     formated_message = title.format(**ctx) + "\n" + message
     ctx['message'] = formated_message
-
-    if not url:
-        log.warning('push-errors: No URL configured, logging message locally.')
-    else:
-        log.debug(f'push-errors Sending message to {url}')
 
     # Allow multiple headers in config
     # Decoding headers
@@ -131,7 +140,7 @@ def push_message(message, extra_context={}):
     try:
         data = json.loads(data)
     except json.JSONDecodeError:
-        log.error(f'push-errors Invalid data: {data}')
+        log.error('push-errors Invalid data')
         return
     # Override each data value with the context
     for key, value in data.items():
@@ -141,38 +150,34 @@ def push_message(message, extra_context={}):
     method = toolkit.config.get('ckanext.push_errors.method', 'POST')
     try:
         response = send_message_to_url(url, headers, data, method)
-    except requests.RequestException as e:
-        log.error(f'push-errors: Failed to send message to {url}. Exception: {str(e)}')
-        return
+    except requests.RequestException as exc:
+        # Exception messages can include the webhook URL and query string.
+        log.error('push-errors: Request failed (%s)', type(exc).__name__)
+        return None
 
-    if not response:
-        return
+    if response is None:
+        return None
 
-    # Validating response
-    if response.status_code not in (200, 201):
-        e = (
-            f'push-errors message NOT sent{response.status_code} {response.text}\n\t'
-            f'DATA: {data}\n\tHEADERS: {headers}'
-        )
-        log.error(e)
+    if 200 <= response.status_code < 300:
+        log.info('push-errors: Message sent (HTTP %s)', response.status_code)
     else:
-        log.info(f'push-errors message sent {response.status_code} {response.text}')
+        # Only include known diagnostic codes, never arbitrary response content.
+        reason = response.text.strip()
+        if reason not in {
+            'invalid_payload', 'invalid_token', 'no_active_hooks', 'no_service',
+            'no_service_id', 'no_team', 'channel_not_found', 'channel_is_archived',
+            'action_prohibited', 'team_disabled', 'no_text', 'rollup_error',
+        }:
+            reason = 'request rejected'
+        log.error('push-errors: Message not sent (HTTP %s): %s', response.status_code, reason)
 
     return response
 
 
 def send_message_to_url(url, headers={}, data={}, method='POST'):
-    """
-    Send a message to a URL (if any)
-    """
+    """Send a message without logging the destination or request contents."""
     if not url:
-        # Emulate and log the message
-        msg = (
-            'push-errors message not sent: No URL configured'
-            f'\n\tDATA: {data}\n\tHEADERS: {headers}'
-        )
-        log.error(msg)
-        return
+        return None
 
     if method == 'POST':
         response = requests.post(url, json=data, headers=headers)

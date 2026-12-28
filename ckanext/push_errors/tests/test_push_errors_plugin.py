@@ -1,6 +1,8 @@
+import traceback
 import pytest
 from unittest.mock import patch, ANY, MagicMock
 from werkzeug.exceptions import InternalServerError, Unauthorized, Forbidden, NotFound
+from ckan.plugins import toolkit
 from ckanext.push_errors.plugin import PushErrorsPlugin
 
 
@@ -58,56 +60,31 @@ def test_middleware_handles_multiple_exceptions(mock_push_message, exception):
         mock_push_message.assert_called_once_with(ANY)
 
 
-@pytest.mark.ckan_config("ckanext.push_errors.traceback_length", "1000")
+@pytest.mark.parametrize("limit", [0, 200, 10000])
 @patch("ckanext.push_errors.plugin.push_message")
-def test_traceback_length_respected_flat_config(mock_push_message):
-    """ Ensure the traceback is limited by the config value (flat .get usage). """
+def test_traceback_keeps_failure_location(mock_push_message, monkeypatch, limit):
+    monkeypatch.setitem(toolkit.config, "ckanext.push_errors.traceback_length", str(limit))
+    app = MagicMock()
+    PushErrorsPlugin().make_middleware(app, {})
+    error_handler = app.register_error_handler.call_args.args[1]
 
-    mock_app = MagicMock()
-    mock_app.register_error_handler = MagicMock()
-
-    plugin = PushErrorsPlugin()
-    plugin.make_middleware(mock_app, {})
-    error_handler = mock_app.register_error_handler.call_args[0][1]
+    def fail(cause):
+        raise ValueError("Outer error") from cause
 
     try:
-        error_handler(InternalServerError("Test exception" + "*" * 2000))
-    except InternalServerError:
-        pass
+        raise RuntimeError("Inner error" + "*" * 1000)
+    except RuntimeError as cause:
+        try:
+            fail(cause)
+        except ValueError as exc:
+            full_trace = traceback.format_exc()
+            with pytest.raises(ValueError) as raised:
+                error_handler(exc)
+            assert raised.value is exc
 
     mock_push_message.assert_called_once()
-    called_msg = mock_push_message.call_args[0][0]
-    trace_section = called_msg.split("```")[1]  # TRACE\n```{...}```
-    assert len(trace_section) <= 1000, f"Traceback length exceeds limit: {len(trace_section)}"
-
-
-@pytest.mark.ckan_config("ckanext.push_errors.traceback_length", "100")
-@patch("ckanext.push_errors.plugin.push_message")
-def test_traceback_length_respected_with_nested_exception(mock_push_message):
-    """ Ensure traceback length is respected in nested exception scenarios."""
-
-    mock_app = MagicMock()
-    mock_app.register_error_handler = MagicMock()
-
-    plugin = PushErrorsPlugin()
-    plugin.make_middleware(mock_app, {})
-    error_handler = mock_app.register_error_handler.call_args[0][1]
-
-    def raise_nested_exception():
-        try:
-            raise ValueError("Inner error" + "*" * 1000)
-        except ValueError:
-            raise InternalServerError("Outer exception" + "*" * 1000)
-
-    try:
-        raise_nested_exception()
-    except InternalServerError as e:
-        try:
-            error_handler(e)
-        except InternalServerError:
-            pass
-
-    mock_push_message.assert_called_once()
-    called_msg = mock_push_message.call_args[0][0]
-    trace_section = called_msg.split("```")[1]
-    assert len(trace_section) <= 100, f"Traceback length exceeds 100: {len(trace_section)}"
+    trace = mock_push_message.call_args.args[0].split("```")[1]
+    assert trace == (full_trace[-limit:] if limit else "")
+    if limit:
+        assert "in fail" in trace
+        assert trace.endswith("ValueError: Outer error\n")

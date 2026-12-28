@@ -4,7 +4,7 @@ from werkzeug.exceptions import Forbidden, Unauthorized, NotFound
 from ckan import plugins
 from ckan.common import current_user
 from ckan.plugins import toolkit
-from ckanext.push_errors.logging import PushErrorHandler, push_message
+from ckanext.push_errors.logging import PushErrorHandler, limit_traceback, push_message
 from ckanext.push_errors.cli import push_errors as push_errors_commands
 
 from ckanext.push_errors.blueprints.push_errors import push_error_bp
@@ -44,11 +44,7 @@ class PushErrorsPlugin(plugins.SingletonPlugin):
                     return None
 
             exception_str = f'{exception} [({type(exception).__name__})]'
-            # get the stacktrace
-            trace = traceback.format_exc()
-            # Limit the max trace length based on configuration
-            max_trace_length = int(toolkit.config.get('ckanext.push_errors.traceback_length', 4000))
-            trace = trace[:max_trace_length]
+            trace = limit_traceback(traceback.format_exc())
             params = toolkit.request.args if toolkit.request else '-'
             path = toolkit.request.path if toolkit.request else '-'
             user = current_user.name if current_user else '-'

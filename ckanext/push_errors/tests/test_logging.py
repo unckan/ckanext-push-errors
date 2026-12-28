@@ -2,7 +2,8 @@ import requests
 import logging
 import pytest
 from datetime import datetime
-from unittest.mock import patch, ANY
+from unittest.mock import patch
+from ckan.plugins import toolkit
 from ckanext.push_errors.logging import push_message, PushErrorHandler
 from ckanext.push_errors import __VERSION__ as push_errors_version
 
@@ -54,7 +55,7 @@ class TestPushErrorLogging:
     def test_push_message_with_invalid_url(self, mock_log, _):
         response = push_message("Test message")
         mock_log.warning.assert_called_once_with(
-            'push-errors: No URL configured, logging message locally.'
+            'push-errors: No URL configured. Message not sent.'
         )
         assert response is None
 
@@ -66,23 +67,88 @@ class TestPushErrorLogging:
         mock_log.error.assert_called_once_with('push-errors: Invalid method')
         assert response is None
 
-    @pytest.mark.ckan_config("ckanext.push_errors.url", "http://mock-url.com")
     @patch("ckanext.push_errors.logging.can_send_message", return_value=True)
     @patch("ckanext.push_errors.logging.requests.post")
-    @patch("ckanext.push_errors.logging.log")
-    def test_push_message_with_network_error(self, mock_log, mock_post, _):
-        mock_post.side_effect = requests.RequestException("Network error")
-        response = push_message("Test message")
-        mock_log.error.assert_called_once_with(
-            'push-errors: Failed to send message to http://mock-url.com. Exception: Network error'
-        )
-        assert response is None
+    def test_network_error_hides_webhook(self, mock_post, _, caplog, monkeypatch):
+        url = "https://example.invalid/services/private-token"
+        monkeypatch.setitem(toolkit.config, "ckanext.push_errors.url", url)
+        mock_post.side_effect = requests.ConnectionError(f"Failed to connect to {url}")
+        with caplog.at_level(logging.DEBUG, logger="ckanext.push_errors.logging"):
+            assert push_message("Test message") is None
+        assert "ConnectionError" in caplog.text
+        assert "private-token" not in caplog.text
 
-    def test_critical_error_logging(self):
-        with patch("ckanext.push_errors.logging.push_message") as mock_push_message:
-            log = logging.getLogger("ckan")
-            log.handlers = []
-            push_error_handler = PushErrorHandler()
-            log.addHandler(push_error_handler)
-            log.critical("This is a critical error!")
-            mock_push_message.assert_called_once_with(ANY)
+    @pytest.mark.parametrize("status", [200, 204, 400, 403, 404, 429, 500])
+    @patch("ckanext.push_errors.logging.can_send_message", return_value=True)
+    @patch("ckanext.push_errors.logging.requests.post")
+    def test_http_status_and_privacy(self, mock_post, _, status, caplog, monkeypatch):
+        url = "https://example.invalid/services/private-token"
+        monkeypatch.setitem(toolkit.config, "ckanext.push_errors.url", url)
+        monkeypatch.setitem(toolkit.config, "ckanext.push_errors.headers",
+                            '{"Authorization": "private-header"}')
+        response = requests.Response()
+        response.status_code = status
+        response._content = b"invalid_payload" if status == 400 else url.encode()
+        mock_post.return_value = response
+
+        with caplog.at_level(logging.DEBUG, logger="ckanext.push_errors.logging"):
+            assert push_message("private-message") is response
+
+        outcome = "Message sent" if status < 300 else "Message not sent"
+        assert f"{outcome} (HTTP {status})" in caplog.text
+        if status == 400:
+            assert "invalid_payload" in caplog.text
+        for secret in ("private-token", "private-header", "private-message"):
+            assert secret not in caplog.text
+
+    @patch("ckanext.push_errors.logging.push_message")
+    def test_critical_error_logging(self, mock_push_message):
+        logger = logging.Logger("ckan")
+        logger.addHandler(PushErrorHandler())
+        logger.critical("This is a critical error!")
+        mock_push_message.assert_called_once()
+        message = mock_push_message.call_args.args[0]
+        assert "This is a critical error!" in message
+        assert "TRACE" not in message
+
+    @patch("ckanext.push_errors.logging.push_message")
+    def test_critical_with_exception(self, mock_push_message, monkeypatch):
+        monkeypatch.setitem(toolkit.config, "ckanext.push_errors.traceback_length", "100")
+        logger = logging.Logger("ckan")
+        logger.addHandler(PushErrorHandler())
+        try:
+            raise RuntimeError("Failed operation")
+        except RuntimeError:
+            logger.critical("Operation %s failed", 42, exc_info=True)
+
+        mock_push_message.assert_called_once()
+        message = mock_push_message.call_args.args[0]
+        assert "Operation 42 failed" in message
+        trace = message.split("```")[1]
+        assert len(trace) <= 100
+        assert trace.endswith("RuntimeError: Failed operation")
+
+    @patch("ckanext.push_errors.logging.push_message")
+    def test_critical_keeps_last_4000_characters_by_default(self, mock_push_message, monkeypatch):
+        monkeypatch.delitem(toolkit.config, "ckanext.push_errors.traceback_length", raising=False)
+        logger = logging.Logger("ckan")
+        logger.addHandler(PushErrorHandler())
+
+        try:
+            try:
+                raise ValueError("INICIO-PRUEBA " + "0123456789" * 500)
+            except ValueError as cause:
+                raise RuntimeError("FINAL-PRUEBA-4000") from cause
+        except RuntimeError as exc:
+            full_trace = logging.Formatter().formatException(
+                (type(exc), exc, exc.__traceback__)
+            )
+            logger.critical("Prueba local de recorte", exc_info=True)
+
+        mock_push_message.assert_called_once()
+        trace = mock_push_message.call_args.args[0].split("```")[1]
+        assert len(full_trace) > 4000
+        assert trace == full_trace[-4000:]
+        assert "INICIO-PRUEBA" not in trace
+        assert 'raise RuntimeError("FINAL-PRUEBA-4000") from cause' in trace
+        assert trace.endswith("RuntimeError: FINAL-PRUEBA-4000")

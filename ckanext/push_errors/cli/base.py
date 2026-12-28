@@ -7,14 +7,13 @@ from ckanext.push_errors.logging import push_message
 def push_message_cli(message):
     """ Push a message """
 
-    click.secho('Pusshing message ...', fg='green')
-    click.secho(f'Message: {message}', fg='yellow', bold=True, bg='black')
-    response = None
     try:
         response = push_message(message)
-    except Exception as e:
-        click.secho(f'Error pushing message: {e}', fg='red')
+    except Exception as exc:
+        raise click.ClickException(f'Push failed ({type(exc).__name__})') from None
+
     if response is None:
-        click.secho('No response', fg='red')
-    else:
-        click.secho('Message sent', fg='green')
+        raise click.ClickException('Message not sent. Check the push-errors logs.')
+    if not 200 <= response.status_code < 300:
+        raise click.ClickException(f'Message not sent (HTTP {response.status_code})')
+    click.secho('Message sent', fg='green')

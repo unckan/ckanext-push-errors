@@ -1,6 +1,8 @@
 import pytest
 from unittest.mock import patch, ANY, MagicMock
 from werkzeug.exceptions import InternalServerError, Unauthorized, Forbidden, NotFound
+from ckan import model
+from ckan.plugins import toolkit
 from ckanext.push_errors.plugin import PushErrorsPlugin
 
 
@@ -56,6 +58,37 @@ def test_middleware_handles_multiple_exceptions(mock_push_message, exception):
         mock_push_message.assert_not_called()
     else:
         mock_push_message.assert_called_once_with(ANY)
+
+
+def _error_handler():
+    mock_app = MagicMock()
+    PushErrorsPlugin().make_middleware(mock_app, {})
+    return mock_app.register_error_handler.call_args[0][1]
+
+
+@pytest.mark.parametrize("exception", [
+    NotFound("Page not found"),
+    toolkit.ObjectNotFound("Dataset not found"),
+    toolkit.NotAuthorized("Not allowed"),
+])
+@patch("ckanext.push_errors.plugin.push_message")
+def test_anonymous_visitor_is_not_reported(mock_push_message, exception):
+    """In a real request the visitor without a session is an AnonymousUser
+    object, not None."""
+    with patch("ckanext.push_errors.plugin.current_user", model.AnonymousUser()):
+        assert _error_handler()(exception) is None
+
+    mock_push_message.assert_not_called()
+
+
+@patch("ckanext.push_errors.plugin.push_message")
+def test_logged_in_user_is_reported(mock_push_message):
+    user = model.User(name="someone")
+    with patch("ckanext.push_errors.plugin.current_user", user):
+        with pytest.raises(toolkit.ObjectNotFound):
+            _error_handler()(toolkit.ObjectNotFound("Dataset not found"))
+
+    mock_push_message.assert_called_once_with(ANY)
 
 
 @pytest.mark.ckan_config("ckanext.push_errors.traceback_length", "1000")

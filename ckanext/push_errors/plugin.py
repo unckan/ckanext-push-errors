@@ -28,7 +28,7 @@ class PushErrorsPlugin(plugins.SingletonPlugin):
 
         def error_handler(exception):
             """ Capture all errors from the application """
-            if not current_user:
+            if not current_user or current_user.is_anonymous:
                 # If no user is logged in, ignore certain exceptions that represent expected scenarios,
                 # such as 401 (Unauthorized), 403 (Forbidden), and 404 (Not Found). These are not system
                 # failures but access-related or missing resource errors.

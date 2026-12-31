@@ -1,5 +1,5 @@
 import pytest
-from unittest.mock import patch, ANY, MagicMock
+from unittest.mock import patch, MagicMock
 from werkzeug.exceptions import InternalServerError, Unauthorized, Forbidden, NotFound
 from ckan import model
 from ckan.plugins import toolkit
@@ -57,7 +57,10 @@ def test_middleware_handles_multiple_exceptions(mock_push_message, exception):
     if isinstance(exception, (Unauthorized, Forbidden, NotFound)):
         mock_push_message.assert_not_called()
     else:
-        mock_push_message.assert_called_once_with(ANY)
+        mock_push_message.assert_called_once()
+        args, kwargs = mock_push_message.call_args
+        assert "Internal error" in args[0]
+        assert "error_id" in kwargs["extra_context"]
 
 
 def _error_handler():
